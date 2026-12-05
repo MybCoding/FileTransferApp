@@ -58,6 +58,22 @@
             transition: background 0.2s;
         }
         .card a:hover { background: #6D28D9; text-decoration: none; }
+        .card a.secondary {
+            background: #f3e8ff;
+            color: #7C3AED;
+            margin-top: 10px;
+        }
+        .card a.secondary:hover { background: #e9d5ff; }
+        .version-badge {
+            display: inline-block;
+            background: #f3e8ff;
+            color: #7C3AED;
+            border-radius: 12px;
+            padding: 3px 12px;
+            font-size: 12px;
+            font-weight: bold;
+            margin-bottom: 12px;
+        }
         .qr-section { margin-top: 18px; padding-top: 15px; border-top: 1px solid #eee; }
         .qr-label { font-size: 12px; color: #888; margin-bottom: 10px; }
         .qr-code {
@@ -76,7 +92,7 @@
 </head>
 <body>
     <div class="hero">
-        <img src="https://raw.githubusercontent.com/MybCoding/FileTransferApp/main/Resources/Images/app_icon.png" alt="FileTransferApp" onerror="this.style.display='none'">
+        <img src="https://raw.githubusercontent.com/MybCoding/FileTransferApp/main/screenshots/app_icon.png" alt="FileTransferApp" onerror="this.style.display='none'">
         <h1>FileTransferApp</h1>
         <p>انتقال فایل و پیام بین کامپیوتر و گوشی از طریق Wi-Fi با سرعت بالا و امنیت کامل</p>
     </div>
@@ -101,16 +117,19 @@
             <h3>گیت‌هاب</h3>
             <p>کد منبع، دانلود آخرین نسخه و گزارش باگ</p>
             <a href="https://github.com/MybCoding/FileTransferApp">مشاهده Repository</a>
+            <a class="secondary" href="https://github.com/MybCoding/FileTransferApp/releases">همه نسخه‌ها (Releases)</a>
         </div>
 
         <div class="card">
             <div class="icon">⬇️</div>
             <h3>دانلود اپلیکیشن</h3>
+            <span class="version-badge">نسخه ۱.۱.۲</span>
             <p>آخرین نسخه پایدار برای ویندوز و اندروید</p>
-            <a href="https://github.com/MybCoding/FileTransferApp/raw/main/dist/FileTransferApp-Setup-1.0.0.exe">دانلود ویندوز</a>
+            <a href="https://github.com/MybCoding/FileTransferApp/releases/download/FileTransferApp-v1.1.3/FileTransferApp-Setup-1.1.2.exe">دانلود نصب‌کننده ویندوز (Setup)</a>
+            <a class="secondary" href="https://github.com/MybCoding/FileTransferApp/releases/download/FileTransferApp-v1.1.3/FileTransferApp-Windows-v1.1.2.zip">نسخه پرتابل ویندوز (ZIP)</a>
             <div class="qr-section">
                 <p class="qr-label">اسکن QR Code برای دانلود اندروید:</p>
-                <img class="qr-code" src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=https://github.com/MybCoding/FileTransferApp/raw/main/dist/FileTransferApp-1.0.0-android-release.apk&bgcolor=FFFFFF&color=7C3AED" alt="QR Code Android Download">
+                <img class="qr-code" src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&amp;data=https://github.com/MybCoding/FileTransferApp/releases/download/FileTransferApp-v1.1.3/FileTransferApp-1.1.2-android-release.apk&amp;bgcolor=FFFFFF&amp;color=7C3AED" alt="QR Code Android Download">
             </div>
         </div>
     </div>
