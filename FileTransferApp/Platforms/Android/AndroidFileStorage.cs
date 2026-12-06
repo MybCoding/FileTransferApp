@@ -46,46 +46,50 @@ namespace FileTransferApp
             try
             {
                 string publicPath = null;
-                string fallbackPath = null;
 
-                if (category == "Images" || category == "Videos" || category == "Audio")
+                try
                 {
-                    try
-                    {
-                        publicPath = await SaveMediaAsync(tempFilePath, fileName, senderFolder, category);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error("FileTransferApp", $"MediaStore save failed: {ex}");
-                    }
+                    publicPath = await SaveToPublicCoreAsync(tempFilePath, fileName, senderFolder, category, promptIfNeeded: true);
                 }
-                else
+                catch (Exception ex)
                 {
-                    try
-                    {
-                        publicPath = await SaveGenericAsync(tempFilePath, fileName, senderFolder, category);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error("FileTransferApp", $"SAF save failed: {ex}");
-                    }
+                    Log.Error("FileTransferApp", $"Public save failed: {ex}");
                 }
 
                 // همیشه یک کپی در app-private directory نگه می‌داریم تا مسیر فایل‌سیستم
                 // واقعی (قابل File.Exists/باز کردن) در MessageModel.FilePath قرار گیرد.
                 // MediaStore/SAF فقط برای رونوشت عمومی در دسترس کاربر است.
-                fallbackPath = await SaveToFallbackAsync(tempFilePath, fileName, senderFolder, category);
+                string fallbackPath = null;
+                try
+                {
+                    fallbackPath = await SaveToFallbackAsync(tempFilePath, fileName, senderFolder, category);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("FileTransferApp", $"Fallback save failed: {ex}");
+                }
 
-                // رونوشت عمومی (اگر موفق شد) را نگه می‌داریم، اما مسیر ارجاع اپ = fallback واقعی.
+                // مسیر ارجاع اپ باید همیشه یک فایل واقعی روی دیسک باشد، وگرنه دکمهٔ
+                // «ذخیره» در چت با خطای «این فایل قابل ذخیره نیست» متوقف می‌شود.
+                // اگر کپی app-private ساخته شد همان را برمی‌گردانیم، در غیر این صورت
+                // فایل temp دریافت‌شده را نگه می‌داریم (به‌جای مسیر نسبی MediaStore).
                 string result = fallbackPath;
-                TryDeleteTemp(tempFilePath);
+                if (!string.IsNullOrEmpty(result))
+                {
+                    TryDeleteTemp(tempFilePath);
+                }
+                else
+                {
+                    Log.Warn("FileTransferApp", $"Fallback copy unavailable; keeping received temp file '{tempFilePath}' (publicPath='{publicPath}')");
+                    result = tempFilePath;
+                }
                 return result;
             }
             catch (Exception ex)
             {
                 Log.Error("FileTransferApp", $"AndroidFileStorage.SaveReceivedFileAsync error: {ex}");
-                TryDeleteTemp(tempFilePath);
-                return null;
+                // فایل temp را پاک نمی‌کنیم تا پیام دریافتی همچنان قابل ذخیره/باز شدن باشد.
+                return File.Exists(tempFilePath) ? tempFilePath : null;
             }
         }
 
@@ -102,11 +106,13 @@ namespace FileTransferApp
 
             try
             {
-                if (category == "Images" || category == "Videos" || category == "Audio")
-                    return await SaveMediaAsync(sourceFilePath, fileName, senderFolder, category);
+                string publicPath = await SaveToPublicCoreAsync(sourceFilePath, fileName, senderFolder, category, promptIfNeeded: true);
+                if (publicPath != null)
+                    return publicPath;
 
-                string publicPath = await SaveGenericAsync(sourceFilePath, fileName, senderFolder, category);
-                return publicPath;
+                // اگر هیچ مقصد عمومی‌ای در دسترس نبود، دست‌کم یک نسخهٔ قابل باز کردن نگه می‌داریم
+                // تا کاربر به‌جای پیام خطا، مسیر فایل ذخیره‌شده را ببیند.
+                return await SaveToFallbackAsync(sourceFilePath, fileName, senderFolder, category);
             }
             catch (Exception ex)
             {
@@ -143,7 +149,7 @@ namespace FileTransferApp
 
             var values = new ContentValues();
             values.Put(MediaStore.MediaColumns.DisplayName, uniqueName);
-            values.Put(MediaStore.MediaColumns.MimeType, GetMimeType(uniqueName));
+            values.Put(MediaStore.MediaColumns.MimeType, ResolveMimeType(uniqueName));
             if (isQPlus)
             {
                 values.Put(MediaStore.MediaColumns.RelativePath, relPath);
@@ -213,8 +219,28 @@ namespace FileTransferApp
             return ResolveUniqueName(existing, fileName);
         }
 
-        private static async Task<string> SaveGenericAsync(string tempFilePath, string fileName, string senderFolder, string category)
+        /// <summary>
+        /// زنجیرهٔ ذخیرهٔ عمومی: MediaStore (برای رسانه‌ها) ← پوشهٔ SAF انتخاب‌شده ←
+        /// MediaStore Downloads (هر نوع فایلی، بدون نیاز به مجوز) ← درخواست پوشه از کاربر.
+        /// </summary>
+        private static async Task<string> SaveToPublicCoreAsync(string sourceFilePath, string fileName, string senderFolder, string category, bool promptIfNeeded)
         {
+            senderFolder = SanitizeSegment(senderFolder, "FileTransferApp");
+            category = SanitizeSegment(category, "Others");
+
+            if (category == "Images" || category == "Videos" || category == "Audio")
+            {
+                try
+                {
+                    var mediaPath = await SaveMediaAsync(sourceFilePath, fileName, senderFolder, category);
+                    if (mediaPath != null) return mediaPath;
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("FileTransferApp", $"MediaStore save failed: {ex}");
+                }
+            }
+
             string uriString = SavedTreeUri;
             if (!string.IsNullOrWhiteSpace(uriString))
             {
@@ -222,23 +248,167 @@ namespace FileTransferApp
                 var resolver = Platform.AppContext?.ContentResolver;
                 if (treeUri != null && resolver != null && HasPersistedPermission(resolver, treeUri))
                 {
-                    return await SaveViaDocumentTreeAsync(treeUri, tempFilePath, fileName, senderFolder, category);
+                    try
+                    {
+                        var safPath = await SaveViaDocumentTreeAsync(treeUri, sourceFilePath, fileName, senderFolder, category);
+                        if (safPath != null) return safPath;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error("FileTransferApp", $"SAF save failed: {ex}");
+                    }
                 }
-
-                Log.Warn("FileTransferApp", "Stored SAF folder is no longer valid; will request again.");
-                SavedTreeUri = null;
-                PickerPrompted = false;
+                else
+                {
+                    Log.Warn("FileTransferApp", "Stored SAF folder is no longer valid; will request again.");
+                    SavedTreeUri = null;
+                    PickerPrompted = false;
+                }
             }
+
+            try
+            {
+                var downloadsPath = await SaveToDownloadsAsync(sourceFilePath, fileName, senderFolder, category);
+                if (downloadsPath != null) return downloadsPath;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("FileTransferApp", $"MediaStore Downloads save failed: {ex}");
+            }
+
+            if (!promptIfNeeded) return null;
 
             if (!PickerPrompted)
             {
                 PickerPrompted = true;
                 var pickedUri = await PromptForFolderAsync();
                 if (pickedUri != null)
-                    return await SaveViaDocumentTreeAsync(pickedUri, tempFilePath, fileName, senderFolder, category);
+                {
+                    try
+                    {
+                        return await SaveViaDocumentTreeAsync(pickedUri, sourceFilePath, fileName, senderFolder, category);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error("FileTransferApp", $"SAF save to picked folder failed: {ex}");
+                    }
+                }
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// ذخیره در پوشهٔ عمومی Downloads با MediaStore — روی Android 10+ برای هر نوع فایلی
+        /// (از جمله APK/EXE/ZIP/ISO) بدون هیچ مجوز یا انتخاب پوشه کار می‌کند.
+        /// </summary>
+        private static async Task<string> SaveToDownloadsAsync(string sourceFilePath, string fileName, string senderFolder, string category)
+        {
+            if (Build.VERSION.SdkInt < BuildVersionCodes.Q) return null;
+
+            var resolver = Platform.AppContext?.ContentResolver;
+            if (resolver == null)
+            {
+                Log.Error("FileTransferApp", "ContentResolver is null; Downloads save aborted");
+                return null;
+            }
+
+            string relPath = $"Download/FileTransferApp/{senderFolder}/{category}";
+            var collectionUri = MediaStore.Downloads.ExternalContentUri;
+            if (collectionUri == null) return null;
+
+            string uniqueName = fileName;
+            try
+            {
+                uniqueName = GetUniqueMediaName(resolver, collectionUri, relPath, fileName);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("FileTransferApp", $"Unique name lookup failed: {ex.Message}");
+            }
+
+            var values = new ContentValues();
+            values.Put(MediaStore.MediaColumns.DisplayName, uniqueName);
+            values.Put(MediaStore.MediaColumns.MimeType, ResolveMimeType(uniqueName));
+            values.Put(MediaStore.MediaColumns.RelativePath, relPath);
+            values.Put(MediaStore.MediaColumns.IsPending, 1);
+
+            var uri = resolver.Insert(collectionUri, values);
+            if (uri == null)
+            {
+                Log.Error("FileTransferApp", "MediaStore Downloads insert returned null");
+                return null;
+            }
+
+            try
+            {
+                await using var input = File.Open(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var output = resolver.OpenOutputStream(uri);
+                if (output == null)
+                    throw new IOException("MediaStore OpenOutputStream returned null");
+                await input.CopyToAsync(output);
+                output.Flush();
+            }
+            catch (Exception ex)
+            {
+                try { resolver.Delete(uri, null, null); } catch { }
+                Log.Error("FileTransferApp", $"Downloads copy failed: {ex}");
+                return null;
+            }
+            finally
+            {
+                try
+                {
+                    var update = new ContentValues();
+                    update.Put(MediaStore.MediaColumns.IsPending, 0);
+                    resolver.Update(uri, update, null, null);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("FileTransferApp", $"MediaStore clear pending error: {ex}");
+                }
+            }
+
+            // MediaStore ممکن است در صورت تکراری بودن نام، خودش «(1)» اضافه کند؛
+            // نام واقعی را از خود رکورد می‌خوانیم تا مسیر نمایش‌داده‌شده دقیق باشد.
+            string actualName = uniqueName;
+            try
+            {
+                using var cursor = resolver.Query(uri, new[] { MediaStore.MediaColumns.DisplayName }, null, null, null);
+                if (cursor != null && cursor.MoveToFirst())
+                {
+                    int nameIdx = cursor.GetColumnIndex(MediaStore.MediaColumns.DisplayName);
+                    if (nameIdx >= 0)
+                    {
+                        var storedName = cursor.GetString(nameIdx);
+                        if (!string.IsNullOrEmpty(storedName)) actualName = storedName;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("FileTransferApp", $"Display name lookup failed: {ex.Message}");
+            }
+
+            return $"{relPath}/{actualName}";
+        }
+
+        private static string SanitizeSegment(string value, string fallback)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return fallback;
+
+            char[] invalid = { '/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0' };
+            var builder = new System.Text.StringBuilder(value.Length);
+            foreach (var ch in value)
+            {
+                if (Array.IndexOf(invalid, ch) >= 0) continue;
+                builder.Append(ch);
+            }
+
+            string cleaned = builder.ToString().Trim().Trim('.');
+            if (cleaned.Length == 0) return fallback;
+            if (cleaned.Length > 60) cleaned = cleaned.Substring(0, 60);
+            return cleaned;
         }
 
         private static async Task<string> SaveViaDocumentTreeAsync(AndroidUri treeUri, string tempFilePath, string fileName, string senderFolder, string category)
@@ -270,7 +440,7 @@ namespace FileTransferApp
             var childrenUri = DocumentsContract.BuildChildDocumentsUriUsingTree(treeUri, parentDocId);
             string uniqueName = GetUniqueDocumentName(resolver, childrenUri, fileName);
 
-            var newDocUri = DocumentsContract.CreateDocument(resolver, parentDocUri, GetMimeType(uniqueName), uniqueName);
+            var newDocUri = DocumentsContract.CreateDocument(resolver, parentDocUri, ResolveMimeType(uniqueName), uniqueName);
             if (newDocUri == null)
             {
                 Log.Error("FileTransferApp", "SAF CreateDocument returned null");
@@ -397,10 +567,11 @@ namespace FileTransferApp
             return nameOnly + ext;
         }
 
-        private static string GetMimeType(string fileName)
+        /// <summary>MIME بر اساس پسوند؛ برای پسوندهای ناشناخته از جدول خود اندروید و در نهایت octet-stream.</summary>
+        public static string ResolveMimeType(string fileName)
         {
-            string ext = Path.GetExtension(fileName)?.ToLowerInvariant();
-            return ext switch
+            string ext = Path.GetExtension(fileName)?.ToLowerInvariant() ?? string.Empty;
+            string mime = ext switch
             {
                 ".jpg" or ".jpeg" => "image/jpeg",
                 ".png" => "image/png",
@@ -430,8 +601,64 @@ namespace FileTransferApp
                 ".zip" => "application/zip",
                 ".rar" => "application/vnd.rar",
                 ".7z" => "application/x-7z-compressed",
-                _ => "application/octet-stream"
+                ".tar" => "application/x-tar",
+                ".gz" => "application/gzip",
+                ".bz2" => "application/x-bzip2",
+                ".xz" => "application/x-xz",
+                ".iso" => "application/x-iso9660-image",
+                ".apk" => "application/vnd.android.package-archive",
+                ".aab" => "application/octet-stream",
+                ".exe" => "application/vnd.microsoft.portable-executable",
+                ".msi" => "application/x-msi",
+                ".dmg" => "application/x-apple-diskimage",
+                ".ipa" => "application/octet-stream",
+                ".jar" => "application/java-archive",
+                ".json" => "application/json",
+                ".xml" => "application/xml",
+                ".html" or ".htm" => "text/html",
+                ".csv" => "text/csv",
+                ".md" => "text/markdown",
+                ".log" => "text/plain",
+                ".epub" => "application/epub+zip",
+                ".odt" => "application/vnd.oasis.opendocument.text",
+                ".ods" => "application/vnd.oasis.opendocument.spreadsheet",
+                ".odp" => "application/vnd.oasis.opendocument.presentation",
+                ".srt" => "application/x-subrip",
+                ".vtt" => "text/vtt",
+                ".m4a" => "audio/mp4",
+                ".flac" => "audio/flac",
+                ".opus" => "audio/opus",
+                ".amr" => "audio/amr",
+                ".wma" => "audio/x-ms-wma",
+                ".m4v" => "video/x-m4v",
+                ".mpg" or ".mpeg" => "video/mpeg",
+                ".3gp" => "video/3gpp",
+                ".webm" => "video/webm",
+                ".ts" => "video/mp2t",
+                ".ttf" => "font/ttf",
+                ".otf" => "font/otf",
+                ".woff" => "font/woff",
+                ".woff2" => "font/woff2",
+                ".psd" => "image/vnd.adobe.photoshop",
+                ".svg" => "image/svg+xml",
+                ".db" or ".sqlite" => "application/x-sqlite3",
+                ".bin" => "application/octet-stream",
+                _ => string.Empty
             };
+
+            if (!string.IsNullOrEmpty(mime)) return mime;
+
+            if (ext.Length > 1)
+            {
+                try
+                {
+                    var mapped = Android.Webkit.MimeTypeMap.Singleton?.GetMimeTypeFromExtension(ext.Substring(1));
+                    if (!string.IsNullOrWhiteSpace(mapped)) return mapped;
+                }
+                catch { }
+            }
+
+            return "application/octet-stream";
         }
 
         private static bool HasPersistedPermission(ContentResolver resolver, AndroidUri treeUri)
@@ -500,6 +727,8 @@ namespace FileTransferApp
                 if (resultCode != Result.Ok || data?.Data == null)
                 {
                     Log.Info("FileTransferApp", "Folder picker cancelled or failed");
+                    // Allow the picker to be shown again on the next save attempt.
+                    PickerPrompted = false;
                     _pickerTcs?.TrySetResult(null);
                     return;
                 }
@@ -509,6 +738,7 @@ namespace FileTransferApp
                 if (resolver == null)
                 {
                     Log.Error("FileTransferApp", "ContentResolver is null; cannot persist folder permission");
+                    PickerPrompted = false;
                     _pickerTcs?.TrySetResult(null);
                     return;
                 }
@@ -527,53 +757,67 @@ namespace FileTransferApp
 
         private static async Task<AndroidUri> PromptForFolderAsync()
         {
-            if (_pickerTcs != null)
-                return await _pickerTcs.Task;
+            var pending = _pickerTcs;
+            if (pending != null)
+                return await pending.Task;
 
             var tcs = new TaskCompletionSource<AndroidUri>(TaskCreationOptions.RunContinuationsAsynchronously);
             _pickerTcs = tcs;
 
-            MainThread.BeginInvokeOnMainThread(async () =>
+            try
             {
-                try
+                MainThread.BeginInvokeOnMainThread(async () =>
                 {
-                    var page = Microsoft.Maui.Controls.Application.Current?.MainPage;
-                    if (page != null)
+                    try
                     {
-                        bool proceed = await page.DisplayAlert(
-                            LocalizationResourceManager.T("FolderPickerTitle"),
-                            LocalizationResourceManager.T("FolderPickerBody"),
-                            LocalizationResourceManager.T("ChooseFolder"),
-                            LocalizationResourceManager.T("Later"));
-                        if (!proceed)
+                        var page = Microsoft.Maui.Controls.Application.Current?.MainPage;
+                        if (page != null)
                         {
+                            bool proceed = await page.DisplayAlert(
+                                LocalizationResourceManager.T("FolderPickerTitle"),
+                                LocalizationResourceManager.T("FolderPickerBody"),
+                                LocalizationResourceManager.T("ChooseFolder"),
+                                LocalizationResourceManager.T("Later"));
+                            if (!proceed)
+                            {
+                                // "Later" must not disable the picker for the rest of the session.
+                                PickerPrompted = false;
+                                tcs.TrySetResult(null);
+                                return;
+                            }
+                        }
+
+                        var activity = Platform.CurrentActivity;
+                        if (activity == null)
+                        {
+                            Log.Error("FileTransferApp", "CurrentActivity is null; cannot launch folder picker");
+                            PickerPrompted = false;
                             tcs.TrySetResult(null);
                             return;
                         }
-                    }
 
-                    var activity = Platform.CurrentActivity;
-                    if (activity == null)
+                        var intent = new Intent(Intent.ActionOpenDocumentTree);
+                        intent.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission | ActivityFlags.GrantPersistableUriPermission | ActivityFlags.GrantPrefixUriPermission);
+                        intent.PutExtra("android.content.extra.SHOW_ADVANCED", true);
+                        activity.StartActivityForResult(intent, RequestCodeSaveFolder);
+                        Log.Info("FileTransferApp", "SAF folder picker launched");
+                    }
+                    catch (Exception ex)
                     {
-                        Log.Error("FileTransferApp", "CurrentActivity is null; cannot launch folder picker");
+                        Log.Error("FileTransferApp", $"PromptForFolderAsync error: {ex}");
+                        PickerPrompted = false;
                         tcs.TrySetResult(null);
-                        return;
                     }
+                });
 
-                    var intent = new Intent(Intent.ActionOpenDocumentTree);
-                    intent.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission | ActivityFlags.GrantPersistableUriPermission | ActivityFlags.GrantPrefixUriPermission);
-                    intent.PutExtra("android.content.extra.SHOW_ADVANCED", true);
-                    activity.StartActivityForResult(intent, RequestCodeSaveFolder);
-                    Log.Info("FileTransferApp", "SAF folder picker launched");
-                }
-                catch (Exception ex)
-                {
-                    Log.Error("FileTransferApp", $"PromptForFolderAsync error: {ex}");
-                    tcs.TrySetResult(null);
-                }
-            });
-
-            return await tcs.Task;
+                return await tcs.Task;
+            }
+            finally
+            {
+                // Clear the in-flight prompt. Without this the completed task was
+                // returned forever and the picker could never be opened again.
+                _pickerTcs = null;
+            }
         }
 
         private static void TryDeleteTemp(string tempFilePath)
@@ -589,19 +833,31 @@ namespace FileTransferApp
             }
         }
 
+        /// <summary>اکتیویتی‌های نصب‌کنندهٔ بستهٔ سیستم که برای باز کردن APK امتحان می‌شوند.</summary>
+        private static IEnumerable<Android.Content.ComponentName> GetSystemInstallerComponents()
+        {
+            yield return new Android.Content.ComponentName("com.google.android.packageinstaller", "com.android.packageinstaller.InstallStart");
+            yield return new Android.Content.ComponentName("com.android.packageinstaller", "com.android.packageinstaller.InstallStart");
+            yield return new Android.Content.ComponentName("com.google.android.packageinstaller", "com.android.packageinstaller.PackageInstallerActivity");
+            yield return new Android.Content.ComponentName("com.android.packageinstaller", "com.android.packageinstaller.PackageInstallerActivity");
+        }
+
         /// <summary>
         /// فایل را با FileProvider سفارشی (که files-path را پوشش می‌دهد) برای مشاهده
         /// به سیستم می‌سپارد و true برمی‌گرداند اگر قادر به پرتاب Intent بود.
         /// </summary>
-        public static async Task<bool> TryOpenWithProviderAsync(string filePath, string mimeType)
+        public static Task<bool> TryOpenWithProviderAsync(string filePath, string mimeType)
         {
             try
             {
                 var activity = Platform.CurrentActivity ?? Platform.AppContext as Android.App.Activity;
-                if (activity == null) return false;
+                if (activity == null) return Task.FromResult(false);
 
                 var file = new Java.IO.File(filePath);
-                if (!file.Exists()) return false;
+                if (!file.Exists()) return Task.FromResult(false);
+
+                if (string.IsNullOrWhiteSpace(mimeType))
+                    mimeType = ResolveMimeType(filePath);
 
                 var contentUri = AndroidX.Core.Content.FileProvider.GetUriForFile(
                     Platform.AppContext,
@@ -610,20 +866,68 @@ namespace FileTransferApp
 
                 var intent = new Intent(Intent.ActionView);
                 intent.SetDataAndType(contentUri, mimeType);
+                intent.ClipData = Android.Content.ClipData.NewRawUri(file.Name, contentUri);
                 intent.AddFlags(ActivityFlags.GrantReadUriPermission);
                 intent.AddFlags(ActivityFlags.GrantWriteUriPermission);
-                intent.AddFlags(ActivityFlags.GrantPersistableUriPermission);
 
-                var chooser = Intent.CreateChooser(intent, (Java.Lang.ICharSequence)null);
-                chooser.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission);
-                activity.StartActivity(chooser);
-                return true;
+                // برای APK نصب‌کنندهٔ بستهٔ سیستم را مستقیم هدف می‌گیریم تا اگر برنامهٔ دیگری
+                // هم پسوند apk را ثبت کرده باشد، انتخابگر برنامه‌ها ظاهر نشود.
+                if (string.Equals(mimeType, "application/vnd.android.package-archive", StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (var component in GetSystemInstallerComponents())
+                    {
+                        var installIntent = new Intent(Intent.ActionView);
+                        installIntent.SetComponent(component);
+                        installIntent.SetDataAndType(contentUri, mimeType);
+                        installIntent.ClipData = Android.Content.ClipData.NewRawUri(file.Name, contentUri);
+                        installIntent.AddFlags(ActivityFlags.GrantReadUriPermission);
+                        try
+                        {
+                            activity.StartActivity(installIntent);
+                            return Task.FromResult(true);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warn("FileTransferApp", $"Installer component '{component.FlattenToShortString()}' failed: {ex.Message}");
+                        }
+                    }
+                }
+
+                // مستقیم باز می‌کنیم تا برای APK نصب‌کنندهٔ بسته باز شود؛ اگر هیچ برنامه‌ای
+                // نوع دقیق را نپذیرفت (پسوندهای کم‌شناخته) با */* دوباره تلاش می‌کنیم.
+                try
+                {
+                    activity.StartActivity(intent);
+                    return Task.FromResult(true);
+                }
+                catch (Android.Content.ActivityNotFoundException)
+                {
+                    Log.Warn("FileTransferApp", $"No viewer for '{mimeType}'; retrying with */*");
+                }
+
+                intent.SetDataAndType(contentUri, "*/*");
+                try
+                {
+                    activity.StartActivity(intent);
+                    return Task.FromResult(true);
+                }
+                catch (Android.Content.ActivityNotFoundException ex)
+                {
+                    Log.Error("FileTransferApp", $"TryOpenWithProviderAsync no suitable app: {ex}");
+                    return Task.FromResult(false);
+                }
+            }
+            catch (Android.Content.ActivityNotFoundException ex)
+            {
+                Log.Error("FileTransferApp", $"TryOpenWithProviderAsync no suitable app: {ex}");
+                return Task.FromResult(false);
             }
             catch (Exception ex)
             {
                 Log.Error("FileTransferApp", $"TryOpenWithProviderAsync error: {ex}");
-                return false;
+                return Task.FromResult(false);
             }
         }
+
     }
 }

@@ -185,6 +185,11 @@ namespace FileTransferApp
             _statusTimer.Start();
 
             _ = _discoveryService.BroadcastPresenceAsync(DeviceInfo.Name, _cts.Token);
+
+            // اگر فایل اشتراکی در صف مانده باشد (مثلاً UI هنگام دریافت آماده نبود)،
+            // همین‌جا از کاربر بخواه دستگاه مقصد را انتخاب کند.
+            if (App.HasPendingSharedFiles)
+                _ = App.PresentPendingSharedFilesAsync();
         }
 
         protected override async void OnDisappearing()
@@ -359,8 +364,39 @@ namespace FileTransferApp
             });
         }
 
+        // تپ روی ردیف دستگاه هم از TapGesture (ویندوز) و هم از SelectionChanged
+        // (اندروید، چون SwipeView تپ را می‌گیرد) می‌آید؛ این فاصله جلوی باز شدن
+        // دو صفحه چت پشت‌سرهم را می‌گیرد.
+        private const int DeviceOpenDebounceMs = 800;
+        private DateTime _lastDeviceOpenUtc = DateTime.MinValue;
+
+        private bool TryBeginDeviceOpen()
+        {
+            var now = DateTime.UtcNow;
+            if ((now - _lastDeviceOpenUtc).TotalMilliseconds < DeviceOpenDebounceMs)
+                return false;
+
+            _lastDeviceOpenUtc = now;
+            return true;
+        }
+
+        private async void OnDeviceSelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            var device = e.CurrentSelection?.FirstOrDefault() as DeviceModel;
+
+            // انتخاب را فوراً پاک می‌کنیم تا تپ بعدی روی همان ردیف هم رویداد بدهد.
+            if (sender is CollectionView list)
+                list.SelectedItem = null;
+
+            if (device == null) return;
+
+            await NavigateToChatPage(device);
+        }
+
         private async Task NavigateToChatPage(DeviceModel device)
         {
+            if (device == null || !TryBeginDeviceOpen()) return;
+
             try
             {
                 var page = new ChatPage(device);
@@ -371,7 +407,12 @@ namespace FileTransferApp
                     App.TryConsumePendingSharedFiles(out var sharedFiles) &&
                     sharedFiles != null && sharedFiles.Count > 0)
                 {
+                    Services.ShareDiag.Log($"NavigateToChatPage: sending {sharedFiles.Count} shared file(s)");
                     await vm.SendSharedFilesAsync(sharedFiles);
+                }
+                else
+                {
+                    Services.ShareDiag.Log("NavigateToChatPage: no pending shared files");
                 }
             }
             catch (Exception ex)

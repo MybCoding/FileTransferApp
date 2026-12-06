@@ -390,6 +390,8 @@ namespace FileTransferApp.ViewModels
 
         public async Task SendSharedFilesAsync(IEnumerable<string> filePaths)
         {
+            Services.ShareDiag.Log($"SendSharedFiles: target={(TargetDevice?.Name ?? "(null)")} count={filePaths?.Count() ?? 0}");
+
             if (TargetDevice == null || filePaths == null) return;
 
             try
@@ -397,7 +399,10 @@ namespace FileTransferApp.ViewModels
                 foreach (var srcPath in filePaths)
                 {
                     if (string.IsNullOrWhiteSpace(srcPath) || !File.Exists(srcPath))
+                    {
+                        Services.ShareDiag.Log($"SendSharedFiles: skipping missing '{srcPath}'");
                         continue;
+                    }
 
                     var fileName = Path.GetFileName(srcPath);
                     if (string.IsNullOrWhiteSpace(fileName))
@@ -472,18 +477,21 @@ namespace FileTransferApp.ViewModels
                         RequestScrollDebounced();
                     });
 
+                    Services.ShareDiag.Log($"SendSharedFiles: enqueued '{fileName}' ({fileSizeBytes} bytes)");
                     _ = Task.Run(async () => await SendSingleFileAsync(fileMessage, fileMessage.PauseCts.Token));
                 }
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"[VM] SendSharedFiles error: {ex.Message}");
+                Services.ShareDiag.Error($"SendSharedFiles error: {ex}");
             }
         }
 
         private async Task SendSingleFileAsync(MessageModel message, CancellationToken ct)
         {
+            Services.ShareDiag.Log($"SendSingle: waiting for send semaphore '{message?.FileName}'");
             await _sendSemaphore.WaitAsync(ct);
+            Services.ShareDiag.Log($"SendSingle: semaphore acquired '{message?.FileName}'");
             try
             {
                 if (string.IsNullOrEmpty(message?.FilePath) || !File.Exists(message.FilePath))
@@ -505,17 +513,14 @@ namespace FileTransferApp.ViewModels
                     bufferSize: 1024 * 1024,
                     useAsync: true);
 
-                long offset = message.BytesTransferred;
-                if (offset > 0 && offset < stream.Length)
-                    stream.Seek(offset, SeekOrigin.Begin);
-                else
-                    offset = 0;
-
+                // Resume point is decided by the receiver ("ACCEPT <offset>"); the
+                // Message_Service seeks the stream and streams only the missing part.
                 var progress = new Progress<double>(p => UpdateFileProgress(message, p));
 
                 IsBusy = true;
                 _ = Message_Service.SendStatusAsync(TargetDevice.IPAddress, GetSendingStatus(message.FileName));
 
+                Services.ShareDiag.Log($"SendSingle: calling SendFileAsync target={TargetDevice.IPAddress} size={stream.Length}");
                 bool success = await Message_Service.SendFileAsync(
                     TargetDevice.IPAddress,
                     DeviceInfo.Current.Name,
@@ -525,6 +530,7 @@ namespace FileTransferApp.ViewModels
                     stream.Length,
                     progress,
                     ct);
+                Services.ShareDiag.Log($"SendSingle: SendFileAsync returned {success}");
                 IsBusy = false;
                 _ = Message_Service.SendStatusAsync(TargetDevice.IPAddress, null);
 
@@ -533,9 +539,15 @@ namespace FileTransferApp.ViewModels
                     if (message.State == TransferState.Paused) return;
 
                     if (success)
+                    {
                         message.MarkCompleted();
-                    else
-                        message.TransferProgress = 0.0;
+                    }
+                    else if (message.State != TransferState.Paused)
+                    {
+                        // Keep the received prefix so Retry/Resume can continue from it.
+                        message.TransferProgress = Math.Clamp(
+                            message.FileSizeBytes > 0 ? (double)message.BytesTransferred / message.FileSizeBytes : 0, 0, 1);
+                    }
 
                     if (!success)
                     {
@@ -556,6 +568,7 @@ namespace FileTransferApp.ViewModels
             }
             catch (Exception ex)
             {
+                Services.ShareDiag.Error($"SendSingle: exception {ex}");
                 await MainThread.InvokeOnMainThreadAsync(async () =>
                 {
                     message.MarkFailed(ex.Message);
@@ -610,7 +623,7 @@ namespace FileTransferApp.ViewModels
             try
             {
 #if ANDROID
-                bool launched = await AndroidFileStorage.TryOpenWithProviderAsync(message.FilePath, GetMimeTypeLocal(message.FileName));
+                bool launched = await AndroidFileStorage.TryOpenWithProviderAsync(message.FilePath, AndroidFileStorage.ResolveMimeType(message.FileName));
                 if (!launched)
                 {
                     await MainThread.InvokeOnMainThreadAsync(async () =>
@@ -1170,35 +1183,6 @@ namespace FileTransferApp.ViewModels
             if (string.IsNullOrWhiteSpace(fileNameOrPath)) return false;
             var ext = Path.GetExtension(fileNameOrPath)?.ToLowerInvariant();
             return ext is ".mp4" or ".mkv" or ".avi" or ".mov" or ".wmv";
-        }
-
-        private static string GetMimeTypeLocal(string fileName)
-        {
-            if (string.IsNullOrWhiteSpace(fileName)) return "application/octet-stream";
-            var ext = Path.GetExtension(fileName)?.ToLowerInvariant();
-            return ext switch
-            {
-                ".jpg" or ".jpeg" => "image/jpeg",
-                ".png" => "image/png",
-                ".gif" => "image/gif",
-                ".bmp" => "image/bmp",
-                ".webp" => "image/webp",
-                ".heic" or ".heif" => "image/heic",
-                ".mp4" => "video/mp4",
-                ".mov" => "video/quicktime",
-                ".avi" => "video/x-msvideo",
-                ".mkv" => "video/x-matroska",
-                ".wmv" => "video/x-ms-wmv",
-                ".mp3" => "audio/mpeg",
-                ".wav" => "audio/wav",
-                ".aac" => "audio/aac",
-                ".ogg" => "audio/ogg",
-                ".pdf" => "application/pdf",
-                ".txt" => "text/plain",
-                ".zip" => "application/zip",
-                ".rar" => "application/vnd.rar",
-                _ => "application/octet-stream"
-            };
         }
 
         private void RequestScrollDebounced(int delayMs = 120)

@@ -93,9 +93,49 @@ namespace FileTransferApp.WinUI
             catch { }
         }
 
+        /// <summary>
+        /// آرگومان‌های لانچ اولیه را پردازش می‌کند. رویداد AppInstance.Activated برای
+        /// لانچ اولیه اجرا نمی‌شود؛ پس اگر برنامه با یک فایل (Send to / Open with)
+        /// از حالت بسته شروع شود، این متد فایل را به صف ارسال می‌دهد.
+        /// </summary>
+        public static void DispatchStartupFileArguments()
+        {
+            try
+            {
+                AppActivationArguments activationArgs = null;
+                try { activationArgs = AppInstance.GetCurrent().GetActivatedEventArgs(); } catch { }
+
+                var files = GetFileArguments(activationArgs);
+                if (files.Count > 0)
+                    global::FileTransferApp.App.HandleSharedFiles(files);
+            }
+            catch { }
+        }
+
         private static List<string> GetFileArguments(AppActivationArguments args)
         {
             var result = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddCandidates(IEnumerable<string> tokens)
+            {
+                foreach (var token in tokens)
+                {
+                    if (string.IsNullOrWhiteSpace(token)) continue;
+
+                    string candidate;
+                    try { candidate = token.Trim().Trim('"'); } catch { continue; }
+                    if (string.IsNullOrWhiteSpace(candidate)) continue;
+
+                    // فقط فایل واقعی و «فایل کاربر»؛ مسیر خود پروسه، فایل‌های کنار اپ،
+                    // میانبر .lnk و نام‌های غیرمنتظره نادیده گرفته می‌شوند.
+                    if (!IsUserFileArgument(candidate)) continue;
+
+                    string full;
+                    try { full = Path.GetFullPath(candidate); } catch { continue; }
+                    if (seen.Add(full)) result.Add(full);
+                }
+            }
 
             // ۱) آرگومان‌های ارسال‌شده از طریق redirect (نمونه دوم)
             try
@@ -103,11 +143,7 @@ namespace FileTransferApp.WinUI
                 if (args?.Data is ILaunchActivatedEventArgs launch &&
                     !string.IsNullOrWhiteSpace(launch.Arguments))
                 {
-                    foreach (var p in SplitCommandLine(launch.Arguments))
-                    {
-                        if (!string.IsNullOrWhiteSpace(p) && File.Exists(p))
-                            result.Add(p);
-                    }
+                    AddCandidates(SplitCommandLine(launch.Arguments));
                     if (result.Count > 0) return result;
                 }
             }
@@ -117,15 +153,63 @@ namespace FileTransferApp.WinUI
             try
             {
                 var cli = Environment.GetCommandLineArgs();
+                var tokens = new List<string>();
                 for (int i = 1; i < cli.Length; i++)
-                {
-                    if (!string.IsNullOrWhiteSpace(cli[i]) && File.Exists(cli[i]))
-                        result.Add(cli[i]);
-                }
+                    tokens.Add(cli[i]);
+                AddCandidates(tokens);
             }
             catch { }
 
             return result;
+        }
+
+        /// <summary>
+        /// تعیین می‌کند یک آرگومان واقعاً «فایل کاربر» است یا نه. مسیر خود برنامه، هر فایلی
+        /// در پوشهٔ نصب اپ (exe/dll/jsons اطراف برنامه) و میانبرها رد می‌شوند.
+        /// </summary>
+        private static bool IsUserFileArgument(string path)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+
+                string full = Path.GetFullPath(path);
+                string fileName = Path.GetFileName(full);
+                if (string.IsNullOrWhiteSpace(fileName)) return false;
+
+                // میانبر «Send to» یا هر فایل .lnk هرگز فایل کاربر نیست
+                if (fileName.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) return false;
+
+                string exePath = null;
+                try { exePath = Environment.ProcessPath; } catch { }
+                if (string.IsNullOrEmpty(exePath))
+                {
+                    try { exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName; } catch { }
+                }
+
+                if (!string.IsNullOrEmpty(exePath))
+                {
+                    string exeFull = Path.GetFullPath(exePath);
+
+                    // خود پروسه
+                    if (string.Equals(full, exeFull, StringComparison.OrdinalIgnoreCase)) return false;
+
+                    // هر فایلی در پوشهٔ نصب/اجرای برنامه (FileTransferApp.exe، dllها، پیکربندی‌ها ...)
+                    string appDir = Path.GetDirectoryName(exeFull);
+                    if (!string.IsNullOrEmpty(appDir))
+                    {
+                        string dirPrefix = appDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                                           + Path.DirectorySeparatorChar;
+                        if (full.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase)) return false;
+                    }
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static List<string> SplitCommandLine(string text)

@@ -37,6 +37,14 @@ namespace FileTransferApp.Security
         private static readonly ConcurrentDictionary<string, PendingConfirmation> _pending =
             new(StringComparer.OrdinalIgnoreCase);
 
+        // A resolved confirmation stays in the registry for a while after the user
+        // answers. The two sides do not necessarily wait at the same moment: the
+        // responder is asked at PAIR1 but only waits at PAIR2, and the initiator
+        // raises its prompt before it starts waiting. Removing the entry inside
+        // Complete() made such a late wait look like a rejection and aborted a
+        // pairing the user had already accepted.
+        private static readonly TimeSpan CompletedConfirmationRetention = TimeSpan.FromMinutes(5);
+
         public static string ComputeSas(byte[] masterKey, byte[] transcriptHash) =>
             Crypto.ComputeSas(masterKey, transcriptHash);
 
@@ -49,16 +57,29 @@ namespace FileTransferApp.Security
             return id;
         }
 
-        /// <summary>Completes a pending confirmation. Returns false if unknown/already completed.</summary>
+        /// <summary>
+        /// Completes a pending confirmation. Returns false if unknown/already completed.
+        /// The session is kept (already resolved) so a waiter that starts later still
+        /// sees the answer; it is removed after <see cref="CompletedConfirmationRetention"/>.
+        /// </summary>
         public static bool Complete(string sessionId, bool accepted)
         {
             if (string.IsNullOrWhiteSpace(sessionId)) return false;
+            if (!_pending.TryGetValue(sessionId, out var pending)) return false;
+            if (!pending.Tcs.TrySetResult(accepted)) return false;
+
+            _ = ExpireCompletedAsync(sessionId);
+            return true;
+        }
+
+        private static async Task ExpireCompletedAsync(string sessionId)
+        {
+            try { await Task.Delay(CompletedConfirmationRetention).ConfigureAwait(false); } catch { }
             if (_pending.TryRemove(sessionId, out var pending))
             {
-                pending.Tcs.TrySetResult(accepted);
-                return true;
+                try { pending.Cts.Cancel(); } catch { }
+                try { pending.Cts.Dispose(); } catch { }
             }
-            return false;
         }
 
         /// <summary>
@@ -85,6 +106,11 @@ namespace FileTransferApp.Security
         {
             if (string.IsNullOrWhiteSpace(sessionId)) return false;
             if (!_pending.TryGetValue(sessionId, out var pending)) return false;
+
+            // The user may have answered before this wait began; the stored result counts.
+            if (pending.Tcs.Task.IsCompleted)
+                return await pending.Tcs.Task.ConfigureAwait(false);
+
             var registryDelay = Task.Delay(Timeout.InfiniteTimeSpan, pending.Cts.Token);
             var callerDelay = Task.Delay(Timeout.InfiniteTimeSpan, ct);
             var done = await Task.WhenAny(pending.Tcs.Task, registryDelay, callerDelay).ConfigureAwait(false);

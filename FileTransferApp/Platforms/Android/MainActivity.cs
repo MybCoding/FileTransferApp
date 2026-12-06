@@ -227,18 +227,28 @@ namespace FileTransferApp
                                 }
                             }
                         }
+
+                        // بعضی برنامه‌ها فایل را در Data می‌فرستند نه EXTRA_STREAM
+                        if (files.Count == 0 && intent.Data != null)
+                        {
+                            string dataPath = GetFilePathFromUri(intent.Data);
+                            if (dataPath != null) files.Add(dataPath);
+                        }
                     }
                     catch (System.Exception ex)
                     {
-                        System.Diagnostics.Debug.WriteLine($"[Android] HandleIntent parse error: {ex.Message}");
+                        Services.ShareDiag.Error($"HandleIntent parse error: {ex}");
                     }
+
+                    Services.ShareDiag.Log($"HandleIntent action={action} type={type} data={intent.Data} files={files.Count}" +
+                        (files.Count > 0 ? " paths=" + string.Join(" | ", files) : string.Empty));
 
                     if (files.Count > 0)
                     {
                         try { App.HandleSharedFiles(files); }
                         catch (System.Exception ex)
                         {
-                            System.Diagnostics.Debug.WriteLine($"[Android] HandleSharedFiles error: {ex.Message}");
+                            Services.ShareDiag.Error($"HandleSharedFiles error: {ex}");
                         }
                     }
                 });
@@ -262,13 +272,21 @@ namespace FileTransferApp
                 try
                 {
                     string fileName = GetFileName(uri);
-                    if (string.IsNullOrEmpty(fileName)) fileName = "shared_file_" + System.Guid.NewGuid().ToString();
+                    if (string.IsNullOrEmpty(fileName)) fileName = "shared_file";
+                    fileName = System.IO.Path.GetFileName(fileName);
+                    if (string.IsNullOrEmpty(fileName)) fileName = "shared_file";
 
-                    string tempPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), fileName);
+                    // نام یکتا تا ارسال چند فایل هم‌نام (یا از برنامه‌های مختلف) همدیگر را خراب نکند
+                    // و هر نوع فایلی (apk/pdf/zip/...) بدون محدودیت نوع کپی شود.
+                    string sharedDir = System.IO.Path.Combine(CacheDir?.AbsolutePath ?? System.IO.Path.GetTempPath(), "shared");
+                    System.IO.Directory.CreateDirectory(sharedDir);
+                    string tempPath = System.IO.Path.Combine(sharedDir, System.Guid.NewGuid().ToString("N") + "_" + fileName);
 
                     using (var inputStream = ContentResolver.OpenInputStream(uri))
                     using (var outputStream = System.IO.File.Create(tempPath))
                     {
+                        if (inputStream == null)
+                            throw new System.IO.IOException("OpenInputStream returned null");
                         inputStream.CopyTo(outputStream);
                     }
                     return tempPath;
@@ -285,7 +303,7 @@ namespace FileTransferApp
         private string GetFileName(Android.Net.Uri uri)
         {
             string result = null;
-            if (uri.Scheme.Equals("content"))
+            if ("content".Equals(uri.Scheme, System.StringComparison.OrdinalIgnoreCase))
             {
                 using (ICursor cursor = ContentResolver.Query(uri, null, null, null, null))
                 {
@@ -299,7 +317,8 @@ namespace FileTransferApp
             }
             if (result == null)
             {
-                result = uri.Path;
+                result = uri.Path ?? string.Empty;
+                if (result.Length == 0) return null;
                 int cut = result.LastIndexOf('/');
                 if (cut != -1)
                 {

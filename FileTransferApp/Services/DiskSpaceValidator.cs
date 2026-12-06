@@ -14,6 +14,11 @@ namespace FileTransferApp.Services
         // Windows sets this to the final Downloads folder path.
         public static Func<string>? FinalDownloadPathProvider { get; set; }
 
+        // How many copies the platform writes into the final storage location.
+        // Android writes two (public MediaStore/SAF copy + app-private fallback copy),
+        // Windows writes one. The free-space gate must require all of them.
+        public static int FinalStorageCopyCount { get; set; } = 1;
+
         public static long GetAvailableFreeSpace(string? directoryPath)
         {
             if (string.IsNullOrWhiteSpace(directoryPath)) return -1;
@@ -53,13 +58,20 @@ namespace FileTransferApp.Services
         }
 
         public static bool TryComputeRequiredSpace(long fileSize, long safetyMargin, out long requiredBytes)
+            => TryComputeRequiredSpace(fileSize, safetyMargin, 1, out requiredBytes);
+
+        public static bool TryComputeRequiredSpace(long fileSize, long safetyMargin, int copyCount, out long requiredBytes)
         {
-            if (fileSize < 0 || safetyMargin < 0 || fileSize > long.MaxValue - safetyMargin)
-            {
-                requiredBytes = 0;
-                return false;
-            }
-            requiredBytes = fileSize + safetyMargin;
+            requiredBytes = 0;
+            if (fileSize < 0 || safetyMargin < 0) return false;
+            if (copyCount < 1) copyCount = 1;
+
+            // fileSize * copyCount must not overflow before adding the margin.
+            if (fileSize > long.MaxValue / copyCount) return false;
+            long copiesBytes = fileSize * copyCount;
+
+            if (copiesBytes > long.MaxValue - safetyMargin) return false;
+            requiredBytes = copiesBytes + safetyMargin;
             return true;
         }
 

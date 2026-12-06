@@ -294,8 +294,8 @@ namespace FileTransferApp.Services
                 return false;
             }
 
-            if (fileStream.CanSeek) fileStream.Seek(0, SeekOrigin.Begin);
-
+            // Resume is negotiated by the receiver ("ACCEPT <offset>"); the secured
+            // sender seeks there itself, so nothing may seek the stream beforehand.
             try
             {
                 return await SendFileSecuredAsync(ipAddress, senderName, senderDeviceId, fileName, fileStream, fileSize, progress, ct);
@@ -303,6 +303,7 @@ namespace FileTransferApp.Services
             catch (OperationCanceledException) { return false; }
             catch (Exception ex)
             {
+                ShareDiag.Error($"SendFile secured error: {ex}");
                 Debug.WriteLine($"[Message_Service] SendFile(FILE_OFFER/STREAM) secured error: {ex.Message}");
                 if (!TransferLimits.AllowLegacy) return false;
                 if (fileStream.CanSeek) fileStream.Seek(0, SeekOrigin.Begin);
@@ -321,9 +322,12 @@ namespace FileTransferApp.Services
             CancellationToken ct)
         {
             using var client = new TcpClient { NoDelay = true, ReceiveBufferSize = SocketBufferSize, SendBufferSize = SocketBufferSize };
-            if (!await ConnectAsync(client, ipAddress, Port, TimeSpan.FromSeconds(5), ct)) return false;
+            bool connected = await ConnectAsync(client, ipAddress, Port, TimeSpan.FromSeconds(5), ct);
+            ShareDiag.Log($"SendFileSecured: connect {ipAddress}:{Port} -> {connected}");
+            if (!connected) return false;
 
             var (frame, reader, writer) = await OpenSecuredSenderAsync(client);
+            ShareDiag.Log("SendFileSecured: secured handshake done, sending FILE_OFFER");
 
             writer.Write("FILE_OFFER");
             writer.Write(senderName ?? string.Empty);
@@ -334,8 +338,26 @@ namespace FileTransferApp.Services
 
             var offerRespTask = reader.ReadStringAsync();
             var offerCompleted = await Task.WhenAny(offerRespTask, Task.Delay(TransferLimits.OfferResponseTimeout, ct));
-            if (offerCompleted != offerRespTask || !offerRespTask.Result.StartsWith("ACCEPT", StringComparison.Ordinal))
+            ShareDiag.Log($"SendFileSecured: offer answered={offerCompleted == offerRespTask}");
+            if (offerCompleted != offerRespTask) return false;
+
+            string offerResponse = offerRespTask.Result;
+            ShareDiag.Log($"SendFileSecured: offer response='{offerResponse}'");
+            if (string.IsNullOrEmpty(offerResponse) || !offerResponse.StartsWith("ACCEPT", StringComparison.Ordinal))
                 return false;
+
+            // "ACCEPT <n>" = the receiver already holds n bytes of an interrupted
+            // transfer; continue from there. Plain "ACCEPT" still means offset 0.
+            long resumeOffset = ParseAcceptedOffset(offerResponse, fileSize);
+
+            // The stream is always positioned explicitly below, so the file always goes out
+            // from byte 0 (plain "ACCEPT") or from the receiver's offset ("ACCEPT <n>").
+            // A non-seekable stream cannot be positioned, so it can never be trusted.
+            if (!fileStream.CanSeek)
+            {
+                Debug.WriteLine($"[Message_Service] Send rejected: stream for '{fileName}' is not seekable, offset cannot be set");
+                return false;
+            }
 
             writer.Write("FILE_STREAM");
             await frame.FlushAsync(ct);
@@ -343,21 +365,29 @@ namespace FileTransferApp.Services
             var buffer = ArrayPool<byte>.Shared.Rent(FileTransferBufferSize);
             try
             {
-                if (fileStream.CanSeek) fileStream.Seek(0, SeekOrigin.Begin);
+                // Always reposition: a plain "ACCEPT" (offset 0) must send the file from its
+                // very first byte even if the caller handed over a stream that is not at 0.
+                fileStream.Seek(resumeOffset, SeekOrigin.Begin);
 
+                long remaining = fileSize - resumeOffset;
                 long sent = 0;
-                int read;
                 var sw = Stopwatch.StartNew();
                 var lastReport = TimeSpan.Zero;
 
-                while ((read = await fileStream.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
+                while (remaining > 0)
                 {
+                    // Never read past the declared size (the file may have grown on disk).
+                    int toRead = (int)Math.Min(buffer.Length, remaining);
+                    int read = await fileStream.ReadAsync(buffer, 0, toRead, ct);
+                    if (read <= 0) break;
+
                     await frame.WriteAsync(buffer, 0, read, ct);
                     sent += read;
+                    remaining -= read;
 
-                    if (progress != null && (sw.Elapsed - lastReport > TimeSpan.FromMilliseconds(200) || sent == fileSize))
+                    if (progress != null && (sw.Elapsed - lastReport > TimeSpan.FromMilliseconds(200) || remaining == 0))
                     {
-                        progress.Report(Math.Min(1.0, (double)sent / fileSize));
+                        progress.Report(Math.Min(1.0, (double)(resumeOffset + sent) / fileSize));
                         lastReport = sw.Elapsed;
                     }
                 }
@@ -366,10 +396,13 @@ namespace FileTransferApp.Services
             }
             finally { ArrayPool<byte>.Shared.Return(buffer); }
 
+            ShareDiag.Log("SendFileSecured: payload sent, waiting final ACK");
             var finalRespTask = reader.ReadStringAsync();
             // Increased timeout for large files final ACK
             var finalCompleted = await Task.WhenAny(finalRespTask, Task.Delay(TransferLimits.FinalAckTimeout, ct));
-            return finalCompleted == finalRespTask && finalRespTask.Result == "ACK";
+            bool acked = finalCompleted == finalRespTask && finalRespTask.Result == "ACK";
+            ShareDiag.Log($"SendFileSecured: final ACK={acked}");
+            return acked;
         }
 
         public static async Task<bool> SendFileAsync(
@@ -456,6 +489,9 @@ namespace FileTransferApp.Services
                 _listener = new TcpListener(IPAddress.Any, Port);
                 _listener.Start();
                 _isListening = true;
+
+                // Drop partial transfers that were never resumed.
+                IncomingTransferGuard.CleanupStalePartialFiles(FileSystem.CacheDirectory, TimeSpan.FromHours(24));
 
                 while (!_listenerCts.Token.IsCancellationRequested)
                 {
@@ -769,7 +805,9 @@ namespace FileTransferApp.Services
                             return;
                         }
 
-                        await TryAcceptOfferSecuredAsync(reader, writer, frame, senderIp, senderName, senderDeviceId, fileName, fileSize, ct);
+                        // The resume key must come from the handshake-authenticated peer id,
+                        // not from the untrusted deviceId field inside the offer.
+                        await TryAcceptOfferSecuredAsync(reader, writer, frame, senderIp, senderName, peerDeviceId, fileName, fileSize, ct);
                         return;
                     }
 
@@ -891,7 +929,16 @@ namespace FileTransferApp.Services
             bool received = false;
             try
             {
-                writer.Write("ACCEPT");
+                // A secured peer keeps a deterministic partial file so an interrupted
+                // transfer can be continued. Legacy peers get a throwaway path and
+                // always start from zero (they never resume).
+                bool canResume = !string.IsNullOrWhiteSpace(senderDeviceId);
+                string tempPath = canResume
+                    ? IncomingTransferGuard.CreateResumeTempPath(FileSystem.CacheDirectory, senderDeviceId, fileName, fileSize)
+                    : IncomingTransferGuard.CreateTempPath(FileSystem.CacheDirectory, fileName);
+                long resumeOffset = canResume ? GetExistingPartialLength(tempPath, fileSize) : 0;
+
+                writer.Write(resumeOffset > 0 ? $"ACCEPT {resumeOffset}" : "ACCEPT");
                 await stream.FlushAsync(ct);
 
                 var readNextTask = reader.ReadStringAsync();
@@ -910,13 +957,12 @@ namespace FileTransferApp.Services
                     return false;
                 }
 
-                string tempPath = IncomingTransferGuard.CreateTempPath(FileSystem.CacheDirectory, fileName);
                 try
                 {
                     RaiseFileReceivingStarted(senderIp, senderName, senderDeviceId, fileName, tempPath, fileSize);
                     _ = SendStatusAsync(senderIp, GetReceivingStatus(fileName));
 
-                    var result = await ReceiveFileCoreAsync(stream, ct, tempPath, fileSize,
+                    var result = await ReceiveFileCoreAsync(stream, ct, tempPath, fileSize, resumeOffset,
                         (bytes, total) => RaiseFileReceivingProgress(senderIp, senderName, senderDeviceId, fileName, tempPath, bytes, total));
 
                     if (result == ReceiveResult.Success)
@@ -934,13 +980,17 @@ namespace FileTransferApp.Services
                             ReceiveResult.Stalled => "Timeout",
                             _ => "SizeMismatch"
                         };
+
+                        // Keep the partial file so the sender can resume. A peer that
+                        // overran the declared size is not trusted with a partial.
+                        if (result == ReceiveResult.SizeOverflow) TryDeleteTemp(tempPath);
+
                         writer.Write($"NACK|{reason}");
                         await stream.FlushAsync(ct);
                     }
                 }
                 finally
                 {
-                    if (!received) TryDeleteTemp(tempPath);
                     _ = SendStatusAsync(senderIp, null);
                 }
             }
@@ -960,18 +1010,26 @@ namespace FileTransferApp.Services
             SizeMismatch
         }
 
-        private static async Task<ReceiveResult> ReceiveFileCoreAsync(Stream stream, CancellationToken ct, string tempPath, long expectedSize, Action<long, long> onProgress)
+        private static async Task<ReceiveResult> ReceiveFileCoreAsync(Stream stream, CancellationToken ct, string tempPath, long expectedSize, long resumeOffset, Action<long, long> onProgress)
         {
-            long totalBytes = 0;
+            if (resumeOffset < 0 || resumeOffset > expectedSize) resumeOffset = 0;
+
+            long totalBytes = resumeOffset;
             var sw = Stopwatch.StartNew();
             var lastReport = TimeSpan.Zero;
             var buffer = ArrayPool<byte>.Shared.Rent(FileTransferBufferSize);
             try
             {
-                using var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, FileIoBufferSize, useAsync: true);
+                var fileMode = resumeOffset > 0 ? FileMode.Append : FileMode.Create;
+                using var fs = new FileStream(tempPath, fileMode, FileAccess.Write, FileShare.None, FileIoBufferSize, useAsync: true);
+
+                if (resumeOffset > 0)
+                    onProgress?.Invoke(resumeOffset, expectedSize);
+
                 while (totalBytes < expectedSize)
                 {
-                    var readTask = stream.ReadAsync(buffer, 0, buffer.Length, ct);
+                    int toRead = (int)Math.Min(buffer.Length, expectedSize - totalBytes);
+                    var readTask = stream.ReadAsync(buffer, 0, toRead, ct);
                     if (!await TransferTimeout.TryWaitAsync(readTask, TransferLimits.IncomingIdleTimeout, ct))
                         return ReceiveResult.Stalled;
 
@@ -1091,8 +1149,17 @@ namespace FileTransferApp.Services
                 return false;
             }
 
+            // The final location may need more than one copy (Android writes a public
+            // copy and an app-private one), so require space for every copy.
+            if (!DiskSpaceValidator.TryComputeRequiredSpace(
+                    fileSize, TransferLimits.MinimumFreeDiskSpace, DiskSpaceValidator.FinalStorageCopyCount, out long requiredFinal))
+            {
+                reason = "NoSpace";
+                return false;
+            }
+
             long finalFree = DiskSpaceValidator.GetFinalStorageFreeSpace();
-            if (finalFree >= 0 && finalFree < required)
+            if (finalFree >= 0 && finalFree < requiredFinal)
             {
                 availableBytes = finalFree;
                 reason = "NoSpace";
@@ -1101,6 +1168,42 @@ namespace FileTransferApp.Services
 
             availableBytes = cacheFree;
             return true;
+        }
+
+        /// <summary>Reads the offset out of an "ACCEPT" / "ACCEPT &lt;n&gt;" response.</summary>
+        private static long ParseAcceptedOffset(string acceptResponse, long fileSize)
+        {
+            if (string.IsNullOrEmpty(acceptResponse)) return 0;
+
+            int separator = acceptResponse.IndexOf(' ');
+            if (separator < 0 || separator == acceptResponse.Length - 1) return 0;
+
+            if (!long.TryParse(acceptResponse.Substring(separator + 1).Trim(), out long offset)) return 0;
+            if (offset < 0 || offset > fileSize) return 0;
+            return offset;
+        }
+
+        /// <summary>Length of an already received prefix, or 0 when there is none.</summary>
+        private static long GetExistingPartialLength(string tempPath, long fileSize)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(tempPath) || !File.Exists(tempPath)) return 0;
+
+                long length = new FileInfo(tempPath).Length;
+                if (length <= 0) return 0;
+                if (length > fileSize)
+                {
+                    // Leftover from something else entirely: start clean.
+                    TryDeleteTemp(tempPath);
+                    return 0;
+                }
+                return length;
+            }
+            catch
+            {
+                return 0;
+            }
         }
 
         private static void LogOfferReject(string senderIp, string senderName, string senderDeviceId, string fileName, long requestedSize, long availableSpace, string reason)

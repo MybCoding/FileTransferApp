@@ -58,9 +58,12 @@
             <RefreshView Grid.Row="1"
                          IsRefreshing="{Binding IsRefreshing}"
                          Command="{Binding RefreshCommand}">
+                <!-- Single + SelectionChanged: روی اندروید TapGesture داخل SwipeView گاهی گرفته می‌شود،
+                     پس باز کردن چت با تپ روی کل کارت از طریق انتخاب آیتم انجام می‌شود. -->
                 <CollectionView ItemsSource="{Binding GroupedDevices}"
                                 IsGrouped="True"
-                                SelectionMode="None"
+                                SelectionMode="Single"
+                                SelectionChanged="OnDeviceSelectionChanged"
                                 HorizontalOptions="Fill"
                                 VerticalOptions="Fill">
 

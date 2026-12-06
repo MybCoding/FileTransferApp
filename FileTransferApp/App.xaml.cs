@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace FileTransferApp
@@ -28,6 +29,11 @@ namespace FileTransferApp
             AndroidFileStorage.ValidateSavedTreeUri();
             DiskSpaceValidator.CacheFreeSpaceProvider = AndroidFileStorage.GetCacheFreeSpace;
             DiskSpaceValidator.SharedStorageFreeSpaceProvider = AndroidFileStorage.GetSharedStorageFreeSpace;
+
+            // Every received file is written twice on Android: a public copy
+            // (MediaStore/SAF) plus the app-private fallback copy. The receiver's
+            // free-space gate must reserve room for both or large files can fill the disk.
+            DiskSpaceValidator.FinalStorageCopyCount = 2;
 #else
             DiskSpaceValidator.FinalDownloadPathProvider = () => GetBaseDownloadDirectory();
 #endif
@@ -42,47 +48,110 @@ namespace FileTransferApp
             catch (Exception ex) { Debug.WriteLine($"CRITICAL: GlobalMessageHandler init failed: {ex.Message}"); }
 
             MainPage = new SplashPage();
+
+#if WINDOWS
+            // لانچ سرد با فایل از «Send to» / «Open with»: رویداد Activated برای لانچ
+            // اولیه اجرا نمی‌شود، پس آرگومان‌های خط فرمان را همین‌جا پردازش می‌کنیم.
+            try { WinUI.App.DispatchStartupFileArguments(); } catch { }
+#endif
         }
+
+        private static int _sharePromptActive;
 
         public static void HandleSharedFiles(List<string> filePaths)
         {
             if (filePaths == null || filePaths.Count == 0) return;
 
-            MainThread.BeginInvokeOnMainThread(async () =>
+            // فایل‌ها همان لحظهٔ دریافت در صف قرار می‌گیرند. اگر UI آماده نباشد
+            // (لانچ سرد، صفحهٔ اسپلش، شِل ساخته‌نشده) فایل از دست نمی‌رود و بعداً
+            // هنگام ظاهر شدن صفحهٔ اصلی دوباره پیشنهاد ارسال داده می‌شود.
+            EnqueueSharedFiles(filePaths);
+            ShareDiag.Log($"HandleSharedFiles queued={filePaths.Count} hasPending={HasPendingSharedFiles}");
+
+            MainThread.BeginInvokeOnMainThread(async () => await PresentPendingSharedFilesAsync());
+        }
+
+        public static bool HasPendingSharedFiles
+        {
+            get
             {
-                for (int i = 0; i < 30 && (Application.Current?.MainPage == null || Shell.Current == null); i++)
+                lock (_shareLock) return _pendingSharedFiles.Count > 0;
+            }
+        }
+
+        /// <summary>
+        /// وقتی UI آماده شد، برای فایل‌های در صف درخواست انتخاب دستگاه را نشان می‌دهد.
+        /// اگر UI دیرتر آماده شود، صف دست‌نخورده می‌ماند و MainPage دوباره صدایش می‌زند.
+        /// </summary>
+        public static async Task PresentPendingSharedFilesAsync()
+        {
+            if (Interlocked.CompareExchange(ref _sharePromptActive, 1, 0) != 0) return;
+
+            try
+            {
+                // اسپلش و ساخت Shell ممکن است چند ثانیه طول بکشد (خصوصاً لانچ سرد از Share).
+                for (int i = 0; i < 150 && !IsShareUiReady(); i++)
                     await Task.Delay(200);
 
-                if (Application.Current?.MainPage == null || Shell.Current == null) return;
+                ShareDiag.Log($"PresentPending: uiReady={IsShareUiReady()} mainPage={Application.Current?.MainPage?.GetType().Name} shell={(Shell.Current != null)}");
 
-                try
+                if (!IsShareUiReady())
                 {
-                    EnqueueSharedFiles(filePaths);
-
-                    // اگر از قبل صفحه چت با یک دستگاه متصل باز است، مستقیم به همان چت ارسال کن
-                    var topChat = FindTopmostChatPage();
-                    if (topChat?.BindingContext is ViewModels.ChatPageViewModel openVm &&
-                        openVm.TargetDevice != null)
-                    {
-                        try { await openVm.SendSharedFilesAsync(filePaths); } catch { }
-                        return;
-                    }
-
-                    string fileList = string.Join("\n", filePaths.Select(Path.GetFileName));
-                    bool sendNow = await Application.Current.MainPage.DisplayAlert(
-                        LocalizationResourceManager.T("SharedFilesTitle"),
-                        LocalizationResourceManager.T("SharedFilesBody", fileList),
-                        LocalizationResourceManager.T("Yes"),
-                        LocalizationResourceManager.T("No"));
-
-                    if (sendNow)
-                        await Shell.Current.GoToAsync("//MainPage");
+                    ShareDiag.Log("PresentPending: UI did not become ready; keeping files queued");
+                    return;
                 }
-                catch (Exception ex)
+
+                // اگر از قبل صفحه چت با یک دستگاه متصل باز است، مستقیم به همان چت ارسال کن
+                var topChat = FindTopmostChatPage();
+                if (topChat?.BindingContext is ViewModels.ChatPageViewModel openVm &&
+                    openVm.TargetDevice != null)
                 {
-                    Debug.WriteLine($"App: HandleSharedFiles error: {ex.Message}");
+                    if (TryConsumePendingSharedFiles(out var openFiles) && openFiles.Count > 0)
+                        await openVm.SendSharedFilesAsync(openFiles);
+                    return;
                 }
-            });
+
+                List<string> files;
+                lock (_shareLock)
+                {
+                    if (_pendingSharedFiles.Count == 0) return;
+                    files = new List<string>(_pendingSharedFiles);
+                }
+
+                string fileList = string.Join("\n", files.Select(Path.GetFileName));
+                bool sendNow = await Application.Current.MainPage.DisplayAlert(
+                    LocalizationResourceManager.T("SharedFilesTitle"),
+                    LocalizationResourceManager.T("SharedFilesBody", fileList),
+                    LocalizationResourceManager.T("Yes"),
+                    LocalizationResourceManager.T("No"));
+
+                ShareDiag.Log($"PresentPending: prompt answered sendNow={sendNow} files={files.Count}");
+
+                if (sendNow)
+                {
+                    // اگر از قبل روی صفحهٔ اصلی هستیم این فراخوانی بی‌اثر است
+                    try { await Shell.Current.GoToAsync("//MainPage"); } catch { }
+                }
+                else
+                {
+                    // کاربر ارسال را رد کرد؛ فایل‌ها نباید بعداً ناخواسته ارسال شوند
+                    lock (_shareLock) _pendingSharedFiles.Clear();
+                }
+            }
+            catch (Exception ex)
+            {
+                ShareDiag.Error($"PresentPending error: {ex}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _sharePromptActive, 0);
+            }
+        }
+
+        private static bool IsShareUiReady()
+        {
+            var mainPage = Application.Current?.MainPage;
+            return mainPage != null && !(mainPage is SplashPage) && Shell.Current != null;
         }
 
         private static ChatPage FindTopmostChatPage()
@@ -108,8 +177,14 @@ namespace FileTransferApp
                 {
                     foreach (var p in filePaths)
                     {
-                        if (!string.IsNullOrWhiteSpace(p))
-                            _pendingSharedFiles.Add(p);
+                        if (string.IsNullOrWhiteSpace(p)) continue;
+
+                        // فایل یکسان نباید دو بار در صف بنشیند (مثلاً intent دوباره ارسال شود)
+                        if (_pendingSharedFiles.Any(existing =>
+                                string.Equals(existing, p, StringComparison.OrdinalIgnoreCase)))
+                            continue;
+
+                        _pendingSharedFiles.Add(p);
                     }
                 }
             }
