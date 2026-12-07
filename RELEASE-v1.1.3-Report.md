@@ -1,6 +1,6 @@
 # FileTransferApp v1.1.3 — Release Report
 
-Release: https://github.com/MybCoding/FileTransferApp/releases/tag/FileTransferApp-v1.1.3
+Release: https://github.com/MybCoding/FileTransferApp/releases/tag/v1.1.3
 Site: https://mybcoding.github.io/FileTransferApp/
 
 ## Main Fix — «ذخیره» روی فایل دریافتی (Android)
