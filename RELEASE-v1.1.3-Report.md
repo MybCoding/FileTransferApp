@@ -1,4 +1,4 @@
-# FileTransferApp v1.1.3 — Release Report
+﻿# FileTransferApp v1.1.3 — Release Report
 
 Release: https://github.com/MybCoding/FileTransferApp/releases/tag/v1.1.3
 Site: https://mybcoding.github.io/FileTransferApp/
@@ -38,8 +38,8 @@ Site: https://mybcoding.github.io/FileTransferApp/
 |---|---|
 | `FileTransferApp-1.1.3-android-release.apk` | 55,134,955 |
 | `FileTransferApp-1.1.3-android-release.apk.idsig` | 439,818 |
-| `FileTransferApp-Setup-1.1.3.exe` | 33,667,350 |
-| `FileTransferApp-Windows-v1.1.3.zip` | 47,517,317 |
+| `FileTransferApp-Setup-1.1.3.exe` | 33,683,668 |
+| `FileTransferApp-Windows-v1.1.3.zip` | 47,517,339 |
 
 ## Verification
 
