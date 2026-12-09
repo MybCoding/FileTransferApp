@@ -14,7 +14,10 @@ namespace FileTransferApp
     [Activity(
         Theme = "@style/Maui.SplashTheme",
         MainLauncher = true,
-        LaunchMode = LaunchMode.SingleTop,
+        // SingleTask (نه SingleTop): وقتی کاربر از گالری/فایل‌منیجر Share می‌زند، اپ در
+        // پس‌زمینه است و با SingleTop اندروید یک نمونهٔ دوم از Activity می‌ساخت که در
+        // MAUI باعث کرش «Window was already created» در OnPostCreate می‌شد.
+        LaunchMode = LaunchMode.SingleTask,
         ConfigurationChanges =
             ConfigChanges.ScreenSize |
             ConfigChanges.Orientation |
