@@ -48,3 +48,6 @@ TestResults/
 *.dmp
 *.hprof
 coverage/
+
+# API keys (promo voice)
+promo/*.key

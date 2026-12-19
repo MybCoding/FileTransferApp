@@ -38,8 +38,8 @@ namespace FileTransferApp.Services
             Preferences.Set(PrefKeyConfigUrl, url.Trim());
         }
 
-        private const string DefaultWindowsInstallerUrl = "https://github.com/MybCoding/FileTransferApp/releases/download/v1.1.4/FileTransferApp-Setup-1.1.4.exe";
-        private const string DefaultVersion = "1.1.4";
+        private const string DefaultWindowsInstallerUrl = "https://github.com/MybCoding/FileTransferApp/releases/download/v1.1.5/FileTransferApp-Setup-1.1.5.exe";
+        private const string DefaultVersion = "1.1.5";
 
         public static async Task<(string url, string version)> GetWindowsInstallerUrlAsync(CancellationToken ct = default)
         {

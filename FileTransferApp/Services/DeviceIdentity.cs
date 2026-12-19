@@ -19,7 +19,7 @@ namespace FileTransferApp.Services
         private const string PrivateKeyPref = "IdentityPrivateKeyV1";
 
         private static readonly object _lock = new();
-        private static DeviceIdentity? _instance;
+        private static volatile DeviceIdentity? _instance;
 
         private byte[]? _privateKeyPkcs8;
         private byte[]? _publicKeySpki;
@@ -30,15 +30,23 @@ namespace FileTransferApp.Services
         {
             get
             {
-                if (_instance == null)
+                // Fast path: only hand out an instance whose key pair is fully loaded.
+                // Publishing _instance before EnsureLoaded() finished let a second thread
+                // (SendStatusAsync runs alongside SendFileAsync) see a half-built identity
+                // and fail with "Identity not loaded".
+                var existing = _instance;
+                if (existing != null && existing.IsLoaded) return existing;
+
+                lock (_lock)
                 {
-                    lock (_lock)
-                    {
-                        _instance ??= new DeviceIdentity();
-                        _instance.EnsureLoaded();
-                    }
+                    existing = _instance;
+                    if (existing != null && existing.IsLoaded) return existing;
+
+                    var created = new DeviceIdentity();
+                    created.EnsureLoaded();
+                    _instance = created;
+                    return created;
                 }
-                return _instance;
             }
         }
 

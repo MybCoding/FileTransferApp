@@ -283,14 +283,19 @@ namespace FileTransferApp.Services
             Stream fileStream,
             long fileSize,
             IProgress<double> progress = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            Action<string> onFailure = null)
         {
             if (string.IsNullOrWhiteSpace(ipAddress) || string.IsNullOrEmpty(fileName) || fileStream == null || fileSize <= 0)
+            {
+                onFailure?.Invoke("InvalidRequest");
                 return false;
+            }
 
             if (fileSize > TransferLimits.MaxIncomingFileSize)
             {
-                Debug.WriteLine($"[Message_Service] SendFile rejected: '{fileName}' size={fileSize} exceeds MaxIncomingFileSize={TransferLimits.MaxIncomingFileSize}");
+                ShareDiag.Log($"SendFile rejected: '{fileName}' size={fileSize} exceeds MaxIncomingFileSize={TransferLimits.MaxIncomingFileSize}");
+                onFailure?.Invoke("FileTooLarge");
                 return false;
             }
 
@@ -298,14 +303,14 @@ namespace FileTransferApp.Services
             // sender seeks there itself, so nothing may seek the stream beforehand.
             try
             {
-                return await SendFileSecuredAsync(ipAddress, senderName, senderDeviceId, fileName, fileStream, fileSize, progress, ct);
+                return await SendFileSecuredAsync(ipAddress, senderName, senderDeviceId, fileName, fileStream, fileSize, progress, ct, onFailure);
             }
-            catch (OperationCanceledException) { return false; }
+            catch (OperationCanceledException) { onFailure?.Invoke("Canceled"); return false; }
             catch (Exception ex)
             {
                 ShareDiag.Error($"SendFile secured error: {ex}");
                 Debug.WriteLine($"[Message_Service] SendFile(FILE_OFFER/STREAM) secured error: {ex.Message}");
-                if (!TransferLimits.AllowLegacy) return false;
+                if (!TransferLimits.AllowLegacy) { onFailure?.Invoke("NetworkError"); return false; }
                 if (fileStream.CanSeek) fileStream.Seek(0, SeekOrigin.Begin);
                 return await SendFileLegacyAsync(ipAddress, senderName, fileName, fileStream, fileSize, progress);
             }
@@ -319,12 +324,13 @@ namespace FileTransferApp.Services
             Stream fileStream,
             long fileSize,
             IProgress<double> progress,
-            CancellationToken ct)
+            CancellationToken ct,
+            Action<string> onFailure = null)
         {
             using var client = new TcpClient { NoDelay = true, ReceiveBufferSize = SocketBufferSize, SendBufferSize = SocketBufferSize };
             bool connected = await ConnectAsync(client, ipAddress, Port, TimeSpan.FromSeconds(5), ct);
             ShareDiag.Log($"SendFileSecured: connect {ipAddress}:{Port} -> {connected}");
-            if (!connected) return false;
+            if (!connected) { ShareDiag.Log("SendFileSecured: connect failed"); onFailure?.Invoke("Connect"); return false; }
 
             var (frame, reader, writer) = await OpenSecuredSenderAsync(client);
             ShareDiag.Log("SendFileSecured: secured handshake done, sending FILE_OFFER");
@@ -339,12 +345,15 @@ namespace FileTransferApp.Services
             var offerRespTask = reader.ReadStringAsync();
             var offerCompleted = await Task.WhenAny(offerRespTask, Task.Delay(TransferLimits.OfferResponseTimeout, ct));
             ShareDiag.Log($"SendFileSecured: offer answered={offerCompleted == offerRespTask}");
-            if (offerCompleted != offerRespTask) return false;
+            if (offerCompleted != offerRespTask) { onFailure?.Invoke("Timeout"); return false; }
 
             string offerResponse = offerRespTask.Result;
             ShareDiag.Log($"SendFileSecured: offer response='{offerResponse}'");
             if (string.IsNullOrEmpty(offerResponse) || !offerResponse.StartsWith("ACCEPT", StringComparison.Ordinal))
+            {
+                onFailure?.Invoke(ParseRejectReason(offerResponse));
                 return false;
+            }
 
             // "ACCEPT <n>" = the receiver already holds n bytes of an interrupted
             // transfer; continue from there. Plain "ACCEPT" still means offset 0.
@@ -356,6 +365,7 @@ namespace FileTransferApp.Services
             if (!fileStream.CanSeek)
             {
                 Debug.WriteLine($"[Message_Service] Send rejected: stream for '{fileName}' is not seekable, offset cannot be set");
+                onFailure?.Invoke("UnsupportedStream");
                 return false;
             }
 
@@ -402,6 +412,11 @@ namespace FileTransferApp.Services
             var finalCompleted = await Task.WhenAny(finalRespTask, Task.Delay(TransferLimits.FinalAckTimeout, ct));
             bool acked = finalCompleted == finalRespTask && finalRespTask.Result == "ACK";
             ShareDiag.Log($"SendFileSecured: final ACK={acked}");
+            if (!acked)
+            {
+                string finalResp = finalCompleted == finalRespTask ? finalRespTask.Result : null;
+                onFailure?.Invoke(finalCompleted == finalRespTask ? ParseRejectReason(finalResp) : "Timeout");
+            }
             return acked;
         }
 
@@ -411,11 +426,12 @@ namespace FileTransferApp.Services
             string fileName,
             Stream fileStream,
             long fileSize,
-            IProgress<double> progress = null)
+            IProgress<double> progress = null,
+            Action<string> onFailure = null)
         {
             var deviceId = Preferences.Get("DeviceId", string.Empty);
             using var cts = new CancellationTokenSource();
-            return await SendFileAsync(ipAddress, senderName, deviceId, fileName, fileStream, fileSize, progress, cts.Token);
+            return await SendFileAsync(ipAddress, senderName, deviceId, fileName, fileStream, fileSize, progress, cts.Token, onFailure);
         }
 
         private static async Task<bool> SendFileLegacyAsync(
@@ -795,9 +811,11 @@ namespace FileTransferApp.Services
                         long fileSize = reader.ReadInt64();
 
                         string fileName = Path.GetFileName(fileNameRaw) ?? string.Empty;
+                        bool trusted = TrustService.IsTrusted(peerDeviceId, peerFingerprintHex);
+                        ShareDiag.Log($"RecvOffer: from={senderIp} peer={peerDeviceId} file='{fileName}' size={fileSize} trusted={trusted}");
 
                         // Trust Gate: never reserve a slot or touch storage for an untrusted peer.
-                        if (!TrustService.IsTrusted(peerDeviceId, peerFingerprintHex))
+                        if (!trusted)
                         {
                             Debug.WriteLine($"[Message_Service] FILE_OFFER rejected (untrusted) | Ip={senderIp} | DeviceId={peerDeviceId} | File={fileName}");
                             writer.Write("NACK|Untrusted");
@@ -938,12 +956,14 @@ namespace FileTransferApp.Services
                     : IncomingTransferGuard.CreateTempPath(FileSystem.CacheDirectory, fileName);
                 long resumeOffset = canResume ? GetExistingPartialLength(tempPath, fileSize) : 0;
 
+                ShareDiag.Log($"RecvBody: accept file='{fileName}' size={fileSize} offset={resumeOffset} temp='{tempPath}'");
                 writer.Write(resumeOffset > 0 ? $"ACCEPT {resumeOffset}" : "ACCEPT");
                 await stream.FlushAsync(ct);
 
                 var readNextTask = reader.ReadStringAsync();
                 if (!await TransferTimeout.TryWaitAsync(readNextTask, TransferLimits.IncomingFileStreamTimeout, ct))
                 {
+                    ShareDiag.Log($"RecvBody: no FILE_STREAM after ACCEPT file='{fileName}'");
                     writer.Write("NACK|Timeout");
                     await stream.FlushAsync(ct);
                     return false;
@@ -952,6 +972,7 @@ namespace FileTransferApp.Services
                 string next = await readNextTask;
                 if (next != "FILE_STREAM")
                 {
+                    ShareDiag.Log($"RecvBody: unexpected next='{next}' file='{fileName}'");
                     writer.Write("NACK|Protocol");
                     await stream.FlushAsync(ct);
                     return false;
@@ -968,6 +989,7 @@ namespace FileTransferApp.Services
                     if (result == ReceiveResult.Success)
                     {
                         received = true;
+                        ShareDiag.Log($"RecvBody: done file='{fileName}' size={fileSize}");
                         RaiseFileEvents(senderIp, senderName, senderDeviceId, fileName, tempPath, fileSize);
                         writer.Write("ACK");
                         await stream.FlushAsync(ct);
@@ -980,6 +1002,7 @@ namespace FileTransferApp.Services
                             ReceiveResult.Stalled => "Timeout",
                             _ => "SizeMismatch"
                         };
+                        ShareDiag.Log($"RecvBody: failed file='{fileName}' size={fileSize} reason={reason}");
 
                         // Keep the partial file so the sender can resume. A peer that
                         // overran the declared size is not trusted with a partial.
@@ -996,6 +1019,7 @@ namespace FileTransferApp.Services
             }
             catch (Exception ex)
             {
+                ShareDiag.Error($"RecvBody: exception file='{fileName}' {ex.GetType().Name}: {ex.Message}");
                 Debug.WriteLine($"[Message_Service] ReceiveOfferBody error: {ex.Message}");
                 return false;
             }
@@ -1132,11 +1156,13 @@ namespace FileTransferApp.Services
         {
             reason = null;
             availableBytes = 0;
+            long maxReserve = TransferLimits.MinimumFreeDiskSpace;
 
             long required;
-            if (!DiskSpaceValidator.TryComputeRequiredSpace(fileSize, TransferLimits.MinimumFreeDiskSpace, out required))
+            if (!DiskSpaceValidator.TryComputeReceiveRequiredSpace(fileSize, maxReserve, 1, out required, out long reserve))
             {
                 reason = "NoSpace";
+                ShareDiag.Log($"RecvSpace: overflow size={fileSize}");
                 return false;
             }
 
@@ -1146,15 +1172,17 @@ namespace FileTransferApp.Services
             {
                 availableBytes = cacheFree;
                 reason = "NoSpace";
+                ShareDiag.Log($"RecvSpace: cache reject free={cacheFree} required={required} reserve={reserve} size={fileSize}");
                 return false;
             }
 
             // The final location may need more than one copy (Android writes a public
             // copy and an app-private one), so require space for every copy.
-            if (!DiskSpaceValidator.TryComputeRequiredSpace(
-                    fileSize, TransferLimits.MinimumFreeDiskSpace, DiskSpaceValidator.FinalStorageCopyCount, out long requiredFinal))
+            int copies = Math.Max(1, DiskSpaceValidator.FinalStorageCopyCount);
+            if (!DiskSpaceValidator.TryComputeReceiveRequiredSpace(fileSize, maxReserve, copies, out long requiredFinal, out long reserveFinal))
             {
                 reason = "NoSpace";
+                ShareDiag.Log($"RecvSpace: final overflow size={fileSize} copies={copies}");
                 return false;
             }
 
@@ -1163,10 +1191,12 @@ namespace FileTransferApp.Services
             {
                 availableBytes = finalFree;
                 reason = "NoSpace";
+                ShareDiag.Log($"RecvSpace: final reject free={finalFree} required={requiredFinal} reserve={reserveFinal} size={fileSize} copies={copies}");
                 return false;
             }
 
             availableBytes = cacheFree;
+            ShareDiag.Log($"RecvSpace: ok cacheFree={cacheFree} finalFree={finalFree} required={required} requiredFinal={requiredFinal} size={fileSize} copies={copies}");
             return true;
         }
 
@@ -1181,6 +1211,16 @@ namespace FileTransferApp.Services
             if (!long.TryParse(acceptResponse.Substring(separator + 1).Trim(), out long offset)) return 0;
             if (offset < 0 || offset > fileSize) return 0;
             return offset;
+        }
+
+        /// <summary>Turns "NACK|Reason" (or any non-ACCEPT reply) into a reason code for the UI.</summary>
+        private static string ParseRejectReason(string? response)
+        {
+            if (string.IsNullOrWhiteSpace(response)) return "Rejected";
+            int separator = response.IndexOf('|');
+            if (separator < 0 || separator == response.Length - 1) return "Rejected";
+            string code = response.Substring(separator + 1).Trim();
+            return string.IsNullOrEmpty(code) ? "Rejected" : code;
         }
 
         /// <summary>Length of an already received prefix, or 0 when there is none.</summary>
@@ -1208,6 +1248,7 @@ namespace FileTransferApp.Services
 
         private static void LogOfferReject(string senderIp, string senderName, string senderDeviceId, string fileName, long requestedSize, long availableSpace, string reason)
         {
+            ShareDiag.Log($"RecvOffer: reject reason={reason} from={senderIp} dev={senderDeviceId} file='{fileName}' size={requestedSize} available={availableSpace}");
             Debug.WriteLine($"[Message_Service] FILE_OFFER rejected | Ip={senderIp} | Sender={senderName} | DeviceId={senderDeviceId} | File={fileName} | RequestedSize={requestedSize} | MaxAllowed={TransferLimits.MaxIncomingFileSize} | AvailableSpace={availableSpace} | Reason={reason}");
         }
 

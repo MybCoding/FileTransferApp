@@ -381,9 +381,15 @@ namespace FileTransferApp.ViewModels
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
+                Services.ShareDiag.Error($"PickFile: exception {ex.GetType().Name} hr=0x{ex.HResult:X8}: {ex.Message}");
                 await MainThread.InvokeOnMainThreadAsync(async () =>
                 {
-                    await _currentPage.DisplayAlert(LocalizationResourceManager.T("SelectFileError"), LocalizationResourceManager.T("SelectFileErrorBody", ex.Message), LocalizationResourceManager.T("OK"));
+                    int win32 = ex.HResult & 0xFFFF;
+                    bool diskFull = ex is IOException && (win32 == 0x70 || win32 == 0x27); // ERROR_DISK_FULL / ERROR_HANDLE_DISK_FULL
+                    string body = diskFull
+                        ? LocalizationResourceManager.T("SendFailLocalSpace")
+                        : LocalizationResourceManager.T("SelectFileErrorBody", ex.Message);
+                    await _currentPage.DisplayAlert(LocalizationResourceManager.T("SelectFileError"), body, LocalizationResourceManager.T("OK"));
                 });
             }
         }
@@ -521,6 +527,7 @@ namespace FileTransferApp.ViewModels
                 _ = Message_Service.SendStatusAsync(TargetDevice.IPAddress, GetSendingStatus(message.FileName));
 
                 Services.ShareDiag.Log($"SendSingle: calling SendFileAsync target={TargetDevice.IPAddress} size={stream.Length}");
+                string failureCode = null;
                 bool success = await Message_Service.SendFileAsync(
                     TargetDevice.IPAddress,
                     DeviceInfo.Current.Name,
@@ -529,8 +536,9 @@ namespace FileTransferApp.ViewModels
                     stream,
                     stream.Length,
                     progress,
-                    ct);
-                Services.ShareDiag.Log($"SendSingle: SendFileAsync returned {success}");
+                    ct,
+                    code => failureCode = code);
+                Services.ShareDiag.Log($"SendSingle: SendFileAsync returned {success} reason={failureCode ?? "-"}");
                 IsBusy = false;
                 _ = Message_Service.SendStatusAsync(TargetDevice.IPAddress, null);
 
@@ -551,8 +559,10 @@ namespace FileTransferApp.ViewModels
 
                     if (!success)
                     {
+                        string reasonText = GetSendFailureText(failureCode);
+                        string body = LocalizationResourceManager.T("SendFileErrorBody", message.FileName, TargetDevice?.Name ?? LocalizationResourceManager.T("UnknownDevice"));
                         await _currentPage.DisplayAlert(LocalizationResourceManager.T("SendFileError"),
-                            LocalizationResourceManager.T("SendFileErrorBody", message.FileName, TargetDevice?.Name ?? LocalizationResourceManager.T("UnknownDevice")),
+                            body + "\n\n" + reasonText,
                             LocalizationResourceManager.T("OK"));
                     }
                     RequestScrollDebounced();
@@ -581,6 +591,23 @@ namespace FileTransferApp.ViewModels
             }
         }
 
+        /// <summary>Maps the failure code reported by Message_Service.SendFileAsync to a user-facing reason.</summary>
+        private static string GetSendFailureText(string failureCode)
+        {
+            switch (failureCode)
+            {
+                case "NoSpace": return LocalizationResourceManager.T("SendFailNoSpace");
+                case "Untrusted": return LocalizationResourceManager.T("SendFailUntrusted");
+                case "Busy": return LocalizationResourceManager.T("SendFailBusy");
+                case "Timeout": return LocalizationResourceManager.T("SendFailTimeout");
+                case "Connect": return LocalizationResourceManager.T("SendFailConnect");
+                case "FileTooLarge": return LocalizationResourceManager.T("SendFailFileTooLarge");
+                case "LocalSpace": return LocalizationResourceManager.T("SendFailLocalSpace");
+                case "NetworkError": return LocalizationResourceManager.T("SendFailNetwork");
+                default: return LocalizationResourceManager.T("SendFailGeneric");
+            }
+        }
+
         private void UpdateFileProgress(MessageModel message, double currentProgress)
         {
             if (message == null) return;
@@ -593,6 +620,21 @@ namespace FileTransferApp.ViewModels
 
         private async Task<string> CopyFileResultToCacheAsync(FileResult file, CancellationToken ct)
         {
+#if WINDOWS
+            // On Windows the picker hands us the real file path. Stream from it
+            // directly instead of copying the whole file into the cache first:
+            // the copy needs the file's size in free C: space and fails before any
+            // transfer starts when the system drive is nearly full.
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(file?.FullPath) && File.Exists(file.FullPath))
+                {
+                    Services.ShareDiag.Log($"PickFile: streaming picked file directly '{file.FullPath}'");
+                    return file.FullPath;
+                }
+            }
+            catch { }
+#endif
             string safeName = Path.GetFileName(file.FileName) ?? $"file_{Guid.NewGuid():N}";
             string destPath = Path.Combine(FileSystem.CacheDirectory, $"send_{Guid.NewGuid():N}_{safeName}");
 

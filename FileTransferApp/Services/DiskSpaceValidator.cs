@@ -75,6 +75,36 @@ namespace FileTransferApp.Services
             return true;
         }
 
+        /// <summary>Smallest reserve kept free on a receiver, even for a tiny file.</summary>
+        public const long ReserveFloorBytes = 64L * 1024 * 1024; // 64 MB
+
+        /// <summary>
+        /// Space required to receive one file: every copy the platform will write plus a
+        /// safety reserve. The reserve grows with the file (2x the copies) and is clamped
+        /// between 64 MB and <paramref name="maxReserve"/> (the configured 1 GB margin), so
+        /// small files can still be received on a nearly full disk while large files keep
+        /// a real margin. Returns false only on arithmetic overflow / negative input.
+        /// </summary>
+        public static bool TryComputeReceiveRequiredSpace(long fileSize, long maxReserve, int copyCount, out long requiredBytes, out long reserveBytes)
+        {
+            requiredBytes = 0;
+            reserveBytes = 0;
+            if (fileSize < 0 || maxReserve < 0) return false;
+            if (copyCount < 1) copyCount = 1;
+
+            if (fileSize > long.MaxValue / copyCount) return false;
+            long copiesBytes = fileSize * copyCount;
+
+            long floor = Math.Min(maxReserve, ReserveFloorBytes);
+            long scaled = copiesBytes > long.MaxValue / 2 ? long.MaxValue : copiesBytes * 2;
+            long wanted = Math.Max(floor, scaled);
+            reserveBytes = Math.Min(maxReserve, wanted);
+
+            if (copiesBytes > long.MaxValue - reserveBytes) return false;
+            requiredBytes = copiesBytes + reserveBytes;
+            return true;
+        }
+
         public static long GetFinalStorageFreeSpace()
         {
             try
